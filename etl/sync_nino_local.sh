@@ -21,6 +21,10 @@ echo "=== $(date -u +%FT%TZ) inicio"
 if [ -n "$(git status --porcelain --untracked-files=no | grep -v '^ M public/data/nino\|^ M public/data/csv/nino-' || true)" ]; then
   echo "hay cambios locales sin commitear fuera de los datos; no se sincroniza"; exit 0
 fi
+# Restos de una corrida interrumpida (Mac dormida, red caída) dejan los JSON de datos modificados
+# y bloquean el pull para siempre: el ETL los regenera, así que se descartan antes de actualizar.
+git checkout -q -- public/data/nino 2>/dev/null || true
+git ls-files -m 'public/data/csv/nino-*' | xargs git checkout -q -- 2>/dev/null || true
 git pull --rebase -q origin main || { echo "pull falló"; exit 1; }
 
 set +e
