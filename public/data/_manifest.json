@@ -1,5 +1,5 @@
 {
-  "generado": "2026-12-21T19:12:17Z",
+  "generado": "2026-12-28T20:09:23Z",
   "capas": [
     {
       "archivo": "anp-sernanp.geojson",
@@ -44,13 +44,6 @@
       "fuente": "IBC / SICNA, vía GEOCATMIN (INGEMMET)."
     },
     {
-      "archivo": "reservas-territoriales.geojson",
-      "csv": "csv/reservas-territoriales.csv",
-      "features": 12,
-      "titulo": "Reservas territoriales (PIACI)",
-      "fuente": "Ministerio de Cultura, vía GEOCATMIN (INGEMMET)."
-    },
-    {
       "archivo": "comunidades-campesinas.geojson",
       "csv": "csv/comunidades-campesinas.csv",
       "features": 5043,
@@ -73,6 +66,10 @@
     {
       "tarea": "riesgo-ambiental-oefa.geojson",
       "error": "fallo https://pifa.oefa.gob.pe/arcgis/rest/services/RIESGOS/SERV_RIES_AMB_UF/MapServer/5/query: HTTP Error 403: Forbidden"
+    },
+    {
+      "tarea": "reservas",
+      "error": "fallo https://geocatmin.ingemmet.gob.pe/arcgis/rest/services/SERV_OTRAS_FUENTES/MapServer/18/query: HTTP Error 502: Bad Gateway"
     },
     {
       "tarea": "pasivos-hidro",
