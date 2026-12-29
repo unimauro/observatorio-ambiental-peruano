@@ -90,6 +90,73 @@ INDECI_RSS = """<?xml version="1.0"?><rss><channel><item>
 <item><title><![CDATA[MALICIOSO]]></title><link>https://evil.example/x</link><pubDate>Wed, 04 Nov 2026 12:00:00 +0000</pubDate></item>
 </channel></rss>"""
 
+# Texto (pdftotext -layout) de PDFs del COEN, sintético pero con los formatos reales: dos tablas apiladas,
+# encabezados separados por UN espacio, columnas "AFECTADA" de persona y de vivienda, metros de vía.
+COEN_TXT_A = """  REPORTE COMPLEMENTARIO N.º 100 - 28/12/2026 / COEN-INDECI / 14:14 HORAS
+2. UBICACIÓN:
+     DEPARTAMENTO                PROVINCIA               DISTRITO             LOCALIDAD        SINPAD
+             PUNO                CARABAYA               SAN GABÁN              THIUNI          277863
+
+      El distrito se encuentra declarado en Estado de Emergencia mediante el
+      D. S. N.° 149-2026-PCM, por peligro inminente.
+3. EVALUACIÓN DE DAÑOS:
+   3.1 Reporte de daños
+         Actualizado al 25 de diciembre de 2026, a las 21:45 horas
+                                                VIDA Y SALUD
+                                                 (PERSONA)
+               UBICACIÓN
+                              DAMNIFICADA FALLECIDA LESIONADA DESAPARECIDA
+          DPTO. PUNO
+           PROV. CARABAYA
+            DIST. SAN GABÁN        52          64            58        44
+                                                    DAÑOS MATERIALES
+                                                                  INFRAESTRUCTURA   PRODUCCIÓN
+                UBICACIÓN                    VIVIENDA
+                                                                    DE TRANSPORTE    AGRÍCOLA
+                                                                     VÍA NACIONAL     CULTIVO
+                                  DESTRUIDA         INHABITABLE
+                                                                    AFECTADA (km)   PERDIDO (ha)
+          DPTO. PUNO
+           PROV. CARABAYA
+            DIST. SAN GABÁN             19              10                   2          10
+         Nota: EDAN en proceso de actualización en el SINPAD
+   3.2 Información contextual
+         • El Centro de Operaciones de Emergencia Sectorial del Ministerio de Transportes y
+           Comunicaciones informó que:
+           - El tránsito se encuentra restringido: Red Vial Nacional: PE-34B (Corredor Vial
+              Interoceánico Sur), Tramo: San Gabán- Ollachea.
+           - El tránsito se encuentra interrumpido en la vía que conecta Puno con Madre de Dios.
+"""
+COEN_TXT_B = """   SINPAD N.° 273506
+   3.1 Reporte de daños
+         Actualizado al 14 de noviembre 2026, a las 11:44 horas
+                                                     VIDA Y SALUD
+                                                                                    DAÑOS MATERIALES
+                                                      (PERSONA)
+                   UBICACIÓN
+                                          DAMNIFICADA          AFECTADA         INHABITABLE   AFECTADA
+          DPTO. HUANCAVELICA
+           PROV. HUANCAVELICA
+           DIST. YAULI                               8                545               3       227
+           DIST. ACORIA                              2                  5               1         3
+         Fuente: COER
+"""
+COEN_TXT_C = """   3.1 Reporte de daños
+         Actualizado al 28 de diciembre de 2026, a las 15:37 horas
+                                               INFRAESTRUCTURA        INFRAESTRUCTURA        PRODUCCIÓN
+                    UBICACIÓN                    DE TRANSPORTE            DE RIEGO            AGRÍCOLA
+                                                 VÍA VECINAL            CANAL DE RIEGO
+                                                                                            CULTIVO PERDIDO
+                                                  AFECTADA                AFECTADO
+                                                                                                  (ha)
+                                                      (m)                    (m)
+          DPTO. HUANCAVELICA
+          PROV. CASTROVIRREYNA
+           DISTR. SAN JUAN                    30                    120                 2.3
+         Nota: EDAN en proceso de evaluación por la Municipalidad
+   - El tránsito vehicular en la red vial nacional PE-1NI tramo Oyotún-La Florida se encuentra interrumpido.
+"""
+
 
 def fetch_falso(url, **kw):
     """Simula todas las fuentes. Las capas se reconocen por el typeName de la URL."""
@@ -99,6 +166,12 @@ def fetch_falso(url, **kw):
         return DETALLE_HTML
     if url == bn.INDECI_FEED:
         return INDECI_RSS
+    if url.startswith("https://portal.indeci.gob.pe/emergencias/"):
+        nombre = url.rstrip("/").rsplit("/", 1)[-1]
+        return f'<a href="https://portal.indeci.gob.pe/wp-content/uploads/2026/11/{nombre}.pdf">DESCARGAR ARCHIVO</a>'
+    if url.startswith("https://portal.indeci.gob.pe/wp-content/uploads/"):
+        assert kw.get("binario"), "los PDF se piden en binario"
+        return url.rsplit("/", 1)[-1].encode()
     if url.startswith(bn.NOAA_MENSUAL):
         return NOAA_MENSUAL
     if url.startswith(bn.NOAA_SEMANAL):
@@ -264,14 +337,85 @@ class Unitarias(unittest.TestCase):
         self.assertEqual(r["resumen"]["lluvia_72h"], 2)
         self.assertEqual(r["resumen"]["lluvia_30d"], 2)  # "viejo" tiene 34 días: cuenta en el historial, no en 30 d
 
+    def test_danos_tablas_apiladas_y_encabezados_pegados(self):
+        r = bn.parse_coen_pdf(COEN_TXT_A)
+        self.assertEqual((r["sinpad"], r["decreto"], r["actualizado"], r["en_evaluacion"]), ("277863", "149-2026-PCM", "2026-12-25T21:45", True))
+        self.assertEqual(r["cifras"], {"damnificados": 52, "fallecidos": 64, "lesionados": 58, "desaparecidos": 44, "viviendas_destruidas": 19,
+                                       "viviendas_inhabitables": 10, "vias_km": 2, "cultivo_perdido_ha": 10})
+        self.assertEqual([(t["estado"], t["vias"]) for t in r["transito"]], [("restringido", ["PE-34B"]), ("interrumpido", [])])
+
+    def test_danos_afectada_de_persona_y_de_vivienda_y_varios_distritos(self):
+        r = bn.parse_coen_pdf(COEN_TXT_B)
+        self.assertEqual(r["sinpad"], "273506")
+        self.assertEqual(r["actualizado"], "2026-11-14T11:44")  # "14 de noviembre 2026" (sin "de")
+        self.assertEqual(r["cifras"], {"damnificados": 10, "afectados": 550, "viviendas_inhabitables": 4, "viviendas_afectadas": 230})
+
+    def test_danos_metros_a_km_y_sin_tabla(self):
+        r = bn.parse_coen_pdf(COEN_TXT_C)
+        self.assertEqual(r["cifras"], {"vias_km": 0.03, "canales_m": 120, "cultivo_perdido_ha": 2.3})
+        self.assertEqual(r["transito"][0]["vias"], ["PE-1NI"])
+        vacio = bn.parse_coen_pdf("REPORTE PRELIMINAR sin tabla de daños")
+        self.assertEqual((vacio["cifras"], vacio["columnas"], vacio["sinpad"]), ({}, [], None))
+
+    def test_danos_una_vez_por_emergencia(self):
+        ahora = datetime(2026, 12, 28, 20, tzinfo=timezone.utc)
+        base = {"tipo": "huaycos", "departamento": "PUNO", "distrito": "SAN GABÁN"}
+        reportes = [{**base, "url": "u1", "sinpad": "1", "publicado_utc": "2026-12-22T10:00:00Z", "cifras": {"fallecidos": 20}, "transito": []},
+                    {**base, "url": "u2", "sinpad": "1", "publicado_utc": "2026-12-27T10:00:00Z", "cifras": {"fallecidos": 64, "damnificados": 52}, "transito": []},
+                    {**base, "url": "u3", "sinpad": "1", "publicado_utc": "2026-12-28T10:00:00Z", "cifras": {}, "transito": []},   # sin tabla: no pisa
+                    {**base, "url": "u4", "sinpad": "2", "departamento": "PIURA", "publicado_utc": "2026-12-28T11:00:00Z", "cifras": {"fallecidos": 1}, "en_evaluacion": True,
+                     "transito": [{"estado": "interrumpido", "vias": ["PE-1N"], "texto": "a"}, {"estado": "interrumpido", "vias": [], "texto": "b"}]},
+                    {**base, "url": "u5", "sinpad": "3", "tipo": "incendio", "publicado_utc": "2026-12-28T11:00:00Z", "cifras": {"fallecidos": 9}, "transito": []},
+                    {**base, "url": "u6", "sinpad": "4", "publicado_utc": "2026-10-01T11:00:00Z", "cifras": {"fallecidos": 5}, "transito": []}]
+        d = bn.construir_danos(reportes, ahora)
+        r = d["resumen"]
+        self.assertEqual(len(d["emergencias"]), 4)
+        self.assertEqual(r["totales_30d"]["fallecidos"], 65)       # 64 (último con cifras) + 1; ni el incendio ni lo de >30 días
+        self.assertEqual((r["emergencias_30d"], r["en_evaluacion_30d"], r["vias_interrumpidas_30d"]), (2, 1, 1))
+        self.assertEqual([p["departamento"] for p in r["por_departamento_30d"]], ["PUNO", "PIURA"])
+        al = bn.construir_alertas({}, {}, {}, {}, [], {}, [], [], {}, d)
+        imp = next(a for a in al if a["id"] == "coen-danos")
+        self.assertEqual((imp["nivel"], imp["tipo"]), (4, "impacto"))
+        self.assertIn("65 fallecidos", imp["titulo"])
+        self.assertIn("PIURA (1 fallecido)", imp["detalle"])
+        tr = next(a for a in al if a["id"] == "coen-transito")
+        self.assertIn("1 emergencia", tr["titulo"])
+        self.assertIn("PE-1N", tr["titulo"])
+
+    def test_danos_no_relee_pdfs_y_falla_si_ninguno_se_lee(self):
+        ahora = datetime(2026, 11, 4, 19, tzinfo=timezone.utc)
+        emerg = bn.construir_emergencias(bn.parse_indeci_feed(INDECI_RSS), {}, ahora)
+        pedidos = []
+
+        def fetch(url, **kw):
+            pedidos.append(url)
+            return fetch_falso(url, **kw)
+        rep, proc = bn.descargar_danos(emerg, [], [], fetch=fetch, fetch_bin=lambda u: fetch(u, binario=True), a_texto=lambda b: PDF_FALSOS.get(b, ""), hasta=ahora)
+        self.assertEqual(sorted(r["sinpad"] or "" for r in rep), ["", "277863"])
+        n = len(pedidos)
+        rep2, _ = bn.descargar_danos(emerg, rep, proc, fetch=fetch, hasta=ahora)
+        self.assertEqual((len(pedidos), len(rep2)), (n, len(rep)))   # nada nuevo: no se descarga otra vez
+
+        def roto(url, **kw):
+            raise RuntimeError("caído")
+        with self.assertRaises(RuntimeError), redirect_stdout(io.StringIO()):
+            bn.descargar_danos(emerg, [], [], fetch=roto, fetch_bin=roto, hasta=ahora)
+
+
+PDF_FALSOS = {b"reporte-15463.pdf": COEN_TXT_A, b"reporte-15457.pdf": COEN_TXT_C}
+
+
 class EntornoTemporal(unittest.TestCase):
     def setUp(self):
+        self._pdf = bn.pdf_a_texto
+        bn.pdf_a_texto = lambda datos: PDF_FALSOS.get(datos, "")
         self.tmp = tempfile.TemporaryDirectory()
         self._orig = (bn.OUT_DIR, bn.CSV_DIR)
         bn.OUT_DIR = os.path.join(self.tmp.name, "nino")
         bn.CSV_DIR = os.path.join(self.tmp.name, "csv")
 
     def tearDown(self):
+        bn.pdf_a_texto = self._pdf
         bn.OUT_DIR, bn.CSV_DIR = self._orig
         self.tmp.cleanup()
 
@@ -289,6 +433,10 @@ class Integracion(EntornoTemporal):
     def test_flujo_completo(self):
         estado, _ = self.correr()
         self.assertEqual([f["id"] for f in estado["fuentes"] if f["estado"] == "error"], [])
+        danos = self.leer("danos.json")
+        self.assertEqual(danos["resumen"]["totales_30d"]["fallecidos"], 64)
+        self.assertIn("INDECI_DANOS", [f["id"] for f in estado["fuentes"] if f["estado"] == "ok"])
+        self.assertTrue(os.path.exists(os.path.join(bn.CSV_DIR, "nino-danos-coen.csv")))
         self.assertEqual(estado["ultima_sincronizacion_utc"], "2026-10-28T15:00:00Z")
         enso = self.leer("enso.json")
         self.assertEqual(enso["actual"]["icen_categoria"], "cálida extraordinaria")

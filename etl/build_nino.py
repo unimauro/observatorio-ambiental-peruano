@@ -13,6 +13,8 @@ Fuentes (cada una es una tarea aislada: si falla, se conserva su última versió
   SENAMHI_AVISO    web senamhi.gob.pe (tabla de avisos vigentes) + IDESEP WFS g_aviso:view_aviso(+aux)
                    con viewparams=qry:<nro>_<día>_<año> (sin ese parámetro la vista devuelve 0 filas)
   INDECI_COEN      RSS portal.indeci.gob.pe/emergencias: reportes del COEN (daños reales) y boletines
+  INDECI_DANOS     PDF de cada reporte del COEN: cifras EDAN (fallecidos, damnificados, viviendas, km de vía,
+                   ha de cultivo) y tránsito interrumpido según el COE del MTC. Requiere pdftotext (poppler)
   SENAMHI_AVISO24H IDESEP WFS g_prono_pp_24h:view_aviso24h: zonas con pronóstico de lluvia 24 h
   SENAMHI_QUEBRADAS IDESEP WFS g_acti_quebrada:*: aviso de activación de quebradas (centros
                    poblados expuestos con población/viviendas, distritos por nivel)
@@ -30,6 +32,7 @@ Salidas (public/data/nino/):
   enfen.json       último comunicado oficial
   avisos.json      avisos meteorológicos (con días y departamentos), 24 h, hidrológicos, umbrales superados
   emergencias.json reportes de emergencia del COEN-INDECI (45 días) con sus hechos
+  danos.json       una fila por emergencia (código SINPAD, último reporte) con cifras y tránsito + totales 30 días
   quebradas.json   centros poblados expuestos (columnar) + resúmenes por departamento/nivel
   silvia.json      conteo de cuencas por nivel y día
   sonics.json      conteo de centros poblados por nivel/día/departamento + puntos del día 1
@@ -44,7 +47,7 @@ Garantías: solo biblioteca estándar; ninguna clave; nunca escribe un archivo a
 si una fuente falla, se publica su última versión válida y se marca en estado.json.
 
 Uso:  python etl/build_nino.py
-Variables: NINO_SIN_SENAMHI=1 (omite IDESEP), NINO_SIN_OPEN_METEO=1, NINO_SIN_INDECI=1, NINO_TIMEOUT (seg, def. 90)
+Variables: NINO_SIN_SENAMHI=1 (omite IDESEP), NINO_SIN_OPEN_METEO=1, NINO_SIN_INDECI=1, NINO_SIN_DANOS=1, NINO_TIMEOUT (seg, def. 90)
 """
 import csv
 import html
@@ -132,6 +135,7 @@ ARCHIVO_FUENTE = {
     "SENAMHI_AVISO": "avisos.json", "SENAMHI_AVISO24H": "avisos.json", "SENAMHI_HIDRO": "avisos.json", "SENAMHI_UMBRALES": "avisos.json",
     "SENAMHI_QUEBRADAS": "quebradas.json", "SENAMHI_SILVIA": "silvia.json", "SENAMHI_SONICS": "sonics.json", "SENAMHI_ESTACIONAL": "estacional.json",
     "OPEN_METEO": "pronostico.json", "OPEN_METEO_CAUDAL": "caudales.json", "INDECI_COEN": "emergencias.json",
+    "INDECI_DANOS": "danos.json",
 }
 CAMPOS_CCPP = ["nombre", "departamento", "provincia", "distrito", "nivel", "poblacion", "viviendas", "lat", "lon"]
 
@@ -153,7 +157,7 @@ class RespuestaDemasiadoGrande(RuntimeError):
     pass
 
 
-def http_get(url, *, timeout=None, reintentos=2, ctx=CTX):
+def http_get(url, *, timeout=None, reintentos=2, ctx=CTX, binario=False):
     """GET con reintentos limitados. Devuelve el texto. Las fuentes .gob.pe reintentan sin
     verificar la cadena TLS solo si la verificación falla."""
     timeout = timeout or TIMEOUT
@@ -165,7 +169,7 @@ def http_get(url, *, timeout=None, reintentos=2, ctx=CTX):
                 datos = r.read(MAX_BYTES + 1)
                 if len(datos) > MAX_BYTES:
                     raise RespuestaDemasiadoGrande(f"respuesta mayor a {MAX_BYTES // 2**20} MB")
-                return datos.decode("utf-8", errors="replace")
+                return datos if binario else datos.decode("utf-8", errors="replace")
         except RespuestaDemasiadoGrande:
             raise
         except urllib.error.HTTPError as e:
@@ -179,6 +183,10 @@ def http_get(url, *, timeout=None, reintentos=2, ctx=CTX):
                 continue
         time.sleep(2 * (i + 1))
     raise RuntimeError(ultimo or "error desconocido")
+
+
+def http_get_bin(url, **kw):
+    return http_get(url, binario=True, **kw)
 
 
 def wfs_json(capa, propiedades=None, extra=None, fetch=http_get):
@@ -851,8 +859,319 @@ def construir_emergencias(nuevos, prev, hasta):
     }
 
 
+# ------------------------------------------------- daños (PDF de cada reporte del COEN)
+# El RSS solo trae los HECHOS en texto. Las cifras (fallecidos, viviendas, km de vía, ha de cultivo) y
+# lo que informan los COE sectoriales (MTC: tránsito interrumpido; MINSA; Energía) están en el PDF que
+# enlaza la página de cada reporte. Cada emergencia tiene un código SINPAD y el COEN reemite reportes
+# complementarios con cifras actualizadas: se conserva SOLO el último por código (nunca se suman dos
+# reportes de la misma emergencia).
+DANOS_DIAS = 60          # historial de emergencias con daños que se conserva
+DANOS_MAX_PDF = 30       # PDFs nuevos que se procesan por ejecución (el resto, en la siguiente)
+CLASES_CON_DANOS = ("preliminar", "complementario", "informe")
+_MESES_ES = {m: i for i, m in MESES.items()}
+CAMPOS_DANOS = ("fallecidos", "desaparecidos", "lesionados", "damnificados", "afectados",
+                "viviendas_destruidas", "viviendas_inhabitables", "viviendas_afectadas",
+                "vias_km", "puentes", "canales_m", "cultivo_perdido_ha", "cultivo_afectado_ha",
+                "eess_afectados", "ie_afectadas")
+_PERSONA = ("AFECTAD", "DAMNIFICAD", "FALLECID", "LESIONAD", "HERID", "DESAPARECID")
+_GRUPOS = ("VIDA Y SALUD", "(PERSONA)", "PERSONA", "DANOS MATERIALES", "DANOS A", "SECTORES", "DIVERSOS", "UBICACION", "VIVIENDA")
+
+
+def _sin_tildes(s):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", s or "") if unicodedata.category(c) != "Mn").upper()
+
+
+def pdf_a_texto(datos):
+    """PDF → texto con disposición (pdftotext de poppler). Sin poppler la fuente falla limpio."""
+    import shutil
+    import subprocess
+    exe = shutil.which("pdftotext") or next((p for p in ("/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext", "/usr/bin/pdftotext") if os.path.exists(p)), None)
+    if not exe:
+        raise RuntimeError("pdftotext (poppler) no está instalado")
+    r = subprocess.run([exe, "-layout", "-enc", "UTF-8", "-", "-"], input=datos, capture_output=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f"pdftotext: {r.stderr.decode('utf-8', 'replace')[:120]}")
+    return r.stdout.decode("utf-8", "replace")
+
+
+def _cifra(tok):
+    """'1,200' | '1 200' | '2.3' | '2,5' → número; otra cosa → None."""
+    t = tok.strip().replace(" ", "")
+    if re.fullmatch(r"\d{1,3}(,\d{3})+", t):
+        t = t.replace(",", "")
+    elif re.fullmatch(r"\d+,\d{1,2}", t):
+        t = t.replace(",", ".")
+    if not re.fullmatch(r"\d+(\.\d+)?", t):
+        return None
+    x = float(t)
+    return int(x) if x.is_integer() else x
+
+
+def _frases(linea):
+    """Trozos separados por 2+ espacios con su posición: [(inicio, fin, texto)]. Un trozo que junta
+    varios encabezados de persona/vivienda ('DAMNIFICADA FALLECIDA LESIONADA') se parte por palabra."""
+    out = []
+    for m in re.finditer(r"\S+(?: \S+)*", linea):
+        txt = m.group(0)
+        claves = sum(1 for p in txt.split() if any(_sin_tildes(p).startswith(k) for k in _PERSONA + ("INHABITABLE", "DESTRUID", "COLAPSAD")))
+        if claves >= 2:
+            for w in re.finditer(r"\S+", txt):
+                out.append((m.start() + w.start(), m.start() + w.end(), w.group(0)))
+        else:
+            out.append((m.start(), m.end(), txt))
+    return out
+
+
+def _clasificar_columna(enc, es_persona):
+    """Encabezado (texto sin tildes) → (campo, factor) o (None, None)."""
+    if "FALLECID" in enc:
+        return "fallecidos", 1
+    if "DESAPARECID" in enc:
+        return "desaparecidos", 1
+    if "LESIONAD" in enc or "HERID" in enc:
+        return "lesionados", 1
+    if "DAMNIFICAD" in enc:
+        return "damnificados", 1
+    if "INHABITABLE" in enc:
+        return "viviendas_inhabitables", 1
+    if "DESTRUID" in enc or "COLAPSAD" in enc:
+        return "viviendas_destruidas", 1
+    if "ESTABLECIMIENTO" in enc or "SALUD" in enc and "AFECTAD" in enc and "VIDA" not in enc:
+        return "eess_afectados", 1
+    if "EDUCATIV" in enc:
+        return "ie_afectadas", 1
+    if "LOCAL" in enc or "OFICINA" in enc or "TEMPLO" in enc:
+        return None, None
+    if "PUENTE" in enc:
+        return "puentes", 1
+    if "CANAL" in enc:
+        return "canales_m", (1000 if "(KM)" in enc else 1)
+    if any(k in enc for k in ("VIA ", "VIA(", "CARRETERA", "CAMINO", "TROCHA")) or enc.startswith("VIA") or "VECINAL" in enc or "NACIONAL" in enc or "DEPARTAMENTAL" in enc:
+        return "vias_km", (0.001 if "(M)" in enc else 1)
+    if "CULTIVO" in enc or "(HA)" in enc:
+        return ("cultivo_perdido_ha" if "PERDID" in enc else "cultivo_afectado_ha"), 1
+    if "AFECTAD" in enc:
+        return ("afectados" if es_persona else "viviendas_afectadas"), 1
+    return None, None
+
+
+_ANCLA_PERSONA = ("VIDA Y SALUD", "(PERSONA)", "(PERSONAL)", "PERSONA")
+_ANCLA_MATERIAL = ("DANOS MATERIALES", "DANOS", "MATERIALES", "VIVIENDA")
+_SIN_COLUMNA = ("UBICACION", "DANOS A", "SECTORES", "DIVERSOS", "DANOS A SECTORES", "DANOS A SECTORES DIVERSOS")
+
+
+def _subtabla(encabezado, datos):
+    """Una tabla: líneas de encabezado + filas de datos [(nivel, [(ini, fin, valor)])] con igual nº de cifras."""
+    ncol = len(datos[0][1])
+    centros = [sum((f[1][c][0] + f[1][c][1]) / 2 for f in datos) / len(datos) for c in range(ncol)]
+    encs = [[] for _ in range(ncol)]
+    pos_hoja = [None] * ncol        # centro del encabezado de cada columna (para persona/material)
+    anclas_p, anclas_m = [], []
+    for ln in encabezado:
+        frases = []
+        for a, b, t in _frases(ln):
+            tt = _sin_tildes(t).strip()
+            c = (a + b) / 2
+            if tt in _ANCLA_PERSONA or tt.startswith("VIDA Y SALUD"):
+                anclas_p.append(c)
+            elif tt in _ANCLA_MATERIAL or tt.startswith("DANOS MATERIALES"):
+                anclas_m.append(c)
+            elif tt not in _SIN_COLUMNA and not re.match(r"ACTUALIZADO AL", tt):
+                frases.append((a, b, t))
+        # una línea con tantos encabezados como columnas = la fila de hojas: se empareja por orden
+        if len(frases) == ncol and ncol > 1:
+            for j, (a, b, t) in enumerate(frases):
+                encs[j].append(t)
+                pos_hoja[j] = (a + b) / 2
+            continue
+        for a, b, t in frases:
+            c = (a + b) / 2
+            j = min(range(ncol), key=lambda k: abs(centros[k] - c))
+            if abs(centros[j] - c) <= max(14, (b - a) / 2 + 6):
+                encs[j].append(t)
+                if pos_hoja[j] is None or any(_sin_tildes(t).startswith(k) for k in _PERSONA + ("INHABITABLE", "DESTRUID", "COLAPSAD")):
+                    pos_hoja[j] = c
+    out, columnas, material = {}, [], False
+    for c in range(ncol):
+        enc = " ".join(encs[c])
+        x = pos_hoja[c] if pos_hoja[c] is not None else centros[c]
+        if not anclas_p:
+            es_persona = False
+        elif not anclas_m:
+            es_persona = True
+        else:
+            es_persona = min(abs(v - x) for v in anclas_p) < min(abs(v - x) for v in anclas_m)
+        material = material or not es_persona            # las columnas de persona siempre van primero
+        campo, factor = _clasificar_columna(_sin_tildes(enc), not material)
+        valor = sum(f[1][c][2] for f in datos)
+        columnas.append({"encabezado": enc or None, "valor": valor, "campo": campo})
+        if campo:
+            out[campo] = round(out.get(campo, 0) + valor * factor, 3)
+    return out, columnas
+
+
+def parse_tabla_danos(texto):
+    """Tabla(s) '3.1 Reporte de daños' del PDF (texto con -layout). Puede haber varias apiladas
+    (personas; daños materiales) y las columnas cambian según el evento: cada cifra se asocia al
+    encabezado que tiene encima. Con varios distritos se suman sus filas (o se usa la fila TOTAL).
+    Devuelve (cifras por campo, columnas crudas [{encabezado, valor, campo}], 'actualizado al')."""
+    ini = re.search(r"Reporte de da[ñn]os", texto, re.I)
+    if not ini:
+        return {}, [], None
+    bloque = texto[ini.end():]
+    fin = re.search(r"^\s*(Nota\s*:|Fuente\s*:|3\.2\b|4\.\s)", bloque, re.M | re.I)
+    bloque = bloque[:fin.start()] if fin else bloque[:6000]
+    act = re.search(r"Actualizado al (\d{1,2}) de ([a-záéíóú]+)(?: de)? (\d{4}),? a las (\d{1,2}:\d{2})", bloque, re.I)
+    actualizado = None
+    if act and _MESES_ES.get(act.group(2).lower()):
+        actualizado = f"{int(act.group(3)):04d}-{_MESES_ES[act.group(2).lower()]:02d}-{int(act.group(1)):02d}T{act.group(4).zfill(5)}"
+    out, columnas = {}, []
+    encabezado, datos = [], []
+
+    def cerrar():
+        if not datos:
+            return
+        nivel = "TOTA" if any(d[0] == "TOTA" for d in datos) else next(n for n in ("DIST", "PROV", "DPTO", "DEPA") if any(d[0] == n for d in datos))
+        elegidas = [d for d in datos if d[0] == nivel]
+        ncol = max(len(d[1]) for d in elegidas)
+        cifras, cols = _subtabla(encabezado, [d for d in elegidas if len(d[1]) == ncol])
+        for k, v in cifras.items():
+            out[k] = round(out.get(k, 0) + v, 3)
+        columnas.extend(cols)
+
+    for ln in bloque.splitlines():
+        m = re.match(r"^\s*(TOTAL|DIST(?:R(?:ITO)?)?\.?|PROV(?:INCIA)?\.?|DPTO\.?|DEPARTAMENTO)", _sin_tildes(ln))
+        if m:
+            nums = [(a, b, _cifra(t)) for a, b, t in _frases(ln) if _cifra(t) is not None and a > 8]
+            if nums:
+                datos.append((m.group(1)[:4].rstrip("."), nums))
+            continue
+        if not ln.strip():
+            continue
+        if datos:                      # empieza otra tabla apilada
+            cerrar()
+            encabezado, datos = [], []
+        encabezado.append(ln)
+    cerrar()
+    return out, columnas, actualizado
+
+
+_RE_VIA = re.compile(r"\b((?:PE|[A-Z]{2})-\s?\d{1,3}[A-Z]{0,2})\b")
+
+
+def parse_transito(texto):
+    """Frases de los COE (sobre todo MTC) que dicen que el tránsito está interrumpido o restringido."""
+    plano = re.sub(r"\s+", " ", re.sub(r"Distribución:.*?P á g i n a \d+ \| \d+", " ", texto, flags=re.S))
+    out, vistos = [], set()
+    for fr in re.split(r"(?:\s[-•✓o]\s|(?<=\.)\s(?=[A-ZÁÉÍÓÚ]))", plano):
+        f = _sin_tildes(fr)
+        if not re.search(r"INTERRUMPID|RESTRINGID", f) or not re.search(r"TRANSIT|VIA|CARRETERA|RED VIAL|TRAMO|CAMINO", f):
+            continue
+        txt = _txt(fr, 300)
+        if not txt or txt in vistos:
+            continue
+        vistos.add(txt)
+        vias = sorted({v.replace(" ", "") for v in _RE_VIA.findall(fr) if not v.startswith(("SE-", "DS-"))})
+        out.append({"estado": "interrumpido" if "INTERRUMPID" in f else "restringido", "vias": vias, "texto": txt})
+    return out[:10]
+
+
+def parse_coen_pdf(texto):
+    """Texto de un PDF de reporte del COEN → código SINPAD, decreto de emergencia, cifras y tránsito."""
+    t = texto or ""
+    sinpad = re.search(r"SINPAD\s*N[.°º\s]*(\d{5,7})", t) or re.search(r"c[oó]digo SINPAD[^\d]{0,12}(\d{5,7})", t, re.I)
+    if not sinpad:
+        ub = re.search(r"UBICACI[ÓO]N.*?(?=\n\s*\n\s*\n|3\.\s)", t, re.S)
+        sinpad = re.search(r"\b(\d{6})\b", ub.group(0)) if ub and "SINPAD" in ub.group(0) else None
+    ds = re.findall(r"D\.\s*S\.\s*N[.°º\s]*(\d{1,4}-\d{4}-PCM)", t)
+    cifras, columnas, actualizado = parse_tabla_danos(t)
+    return {"sinpad": sinpad.group(1) if sinpad else None, "decreto": ds[0] if ds else None, "actualizado": actualizado,
+            "cifras": cifras, "columnas": columnas, "transito": parse_transito(t),
+            "en_evaluacion": bool(re.search(r"en proceso de (?:evaluaci|actualizaci)", t, re.I))}
+
+
+def _pdf_del_reporte(html_pagina):
+    m = re.search(r'href="(https://portal\.indeci\.gob\.pe/wp-content/uploads/[^"]+\.pdf)"', html_pagina or "", re.I)
+    return m.group(1) if m else None
+
+
+def descargar_danos(emergencias, prev, procesados, fetch=http_get, fetch_bin=None, a_texto=None, hasta=None, max_pdf=DANOS_MAX_PDF):
+    """Lee los PDF de los reportes del COEN aún no procesados. `prev` son los reportes ya leídos que se
+    conservan y `procesados` las URLs ya vistas (un reporte publicado no cambia). Devuelve
+    (reportes, procesados)."""
+    fetch_bin = fetch_bin or http_get_bin
+    a_texto = a_texto or pdf_a_texto   # se resuelve al llamar (las pruebas lo sustituyen)
+    reportes = {r["url"]: r for r in (prev or []) if isinstance(r, dict) and r.get("url")}
+    vistos = {u for u in (procesados or []) if isinstance(u, str)} | set(reportes)
+    pendientes = [e for e in (emergencias or {}).get("items", []) if e.get("clase") in CLASES_CON_DANOS and e.get("url") and e["url"] not in vistos]
+    errores = 0
+    for e in pendientes[:max_pdf]:
+        base = {k: e.get(k) for k in ("url", "titulo", "publicado_utc", "clase", "tipo", "evento", "departamento", "provincia", "distrito")}
+        base["hechos"] = [_txt(h.get("descripcion"), 300) for h in e.get("hechos") or [] if h.get("descripcion")][:3]
+        try:
+            pdf = _pdf_del_reporte(fetch(e["url"]))
+            reportes[e["url"]] = {**base, "pdf": pdf, **(parse_coen_pdf(a_texto(fetch_bin(pdf))) if pdf else {"cifras": {}, "transito": []})}
+            vistos.add(e["url"])
+        except Exception as ex:  # noqa: BLE001 — se reintenta en la próxima ejecución
+            errores += 1
+            log("danos_pdf", url=e["url"], error=str(ex)[:200])
+    if pendientes and errores == min(len(pendientes), max_pdf):
+        raise RuntimeError(f"no se pudo leer ningún PDF del COEN ({errores} intentos)")
+    limite = ahora_iso((hasta or ahora()) - timedelta(days=DANOS_DIAS))
+    vigentes = {u for u, r in reportes.items() if (r.get("publicado_utc") or "") >= limite}
+    fechas = {e["url"]: e.get("publicado_utc") or "" for e in (emergencias or {}).get("items", []) if e.get("url")}
+    return [reportes[u] for u in vigentes], sorted(u for u in vistos if u in vigentes or fechas.get(u, "") >= limite)
+
+
+def construir_danos(reportes, hasta):
+    """Una fila por emergencia (código SINPAD; si falta, distrito+evento) con el reporte MÁS RECIENTE
+    que trae cifras. Totales a 30 días y vías con tránsito interrumpido/restringido."""
+    por_emerg = {}
+    for r in reportes or []:
+        clave = r.get("sinpad") or f"{r.get('departamento')}|{r.get('distrito')}|{r.get('evento') or r.get('tipo')}"
+        actual = por_emerg.get(clave)
+        tiene = bool(r.get("cifras")) or bool(r.get("transito"))
+        if actual is None or ((r.get("publicado_utc") or "") > (actual.get("publicado_utc") or "") and (tiene or not (actual.get("cifras") or actual.get("transito")))):
+            por_emerg[clave] = {**r, "clave": clave}
+    emerg = sorted(por_emerg.values(), key=lambda r: r.get("publicado_utc") or "", reverse=True)
+    d30 = ahora_iso(hasta - timedelta(days=30))
+    recientes = [e for e in emerg if (e.get("publicado_utc") or "") >= d30]
+    naturales = [e for e in recientes if e.get("tipo") not in ("incendio", "otros", "boletin")]
+
+    def total(xs):
+        return {c: round(sum((x.get("cifras") or {}).get(c, 0) for x in xs), 2) for c in CAMPOS_DANOS}
+
+    por_dep = {}
+    for e in naturales:
+        d = e.get("departamento") or "SIN DATO"
+        p = por_dep.setdefault(d, {"departamento": d, "emergencias": 0, **{c: 0 for c in CAMPOS_DANOS}})
+        p["emergencias"] += 1
+        for c in CAMPOS_DANOS:
+            p[c] = round(p[c] + (e.get("cifras") or {}).get(c, 0), 2)
+    vias = []
+    for e in naturales:
+        for t in e.get("transito") or []:
+            vias.append({"estado": t["estado"], "vias": t["vias"], "texto": t["texto"], "departamento": e.get("departamento"),
+                         "distrito": e.get("distrito"), "evento": e.get("evento"), "publicado_utc": e.get("publicado_utc"), "url": e.get("url")})
+    return {
+        "fuente": "COEN · INDECI (PDF de reportes de emergencia; cifras EDAN preliminares)",
+        "pagina": "https://portal.indeci.gob.pe/emergencias/",
+        "emergencias": emerg,
+        "resumen": {
+            "emergencias_30d": len(naturales), "con_cifras_30d": sum(1 for e in naturales if e.get("cifras")),
+            "en_evaluacion_30d": sum(1 for e in naturales if e.get("en_evaluacion")),
+            "totales_30d": total(naturales),
+            "por_departamento_30d": sorted(por_dep.values(), key=lambda p: (-p["fallecidos"], -p["damnificados"], -p["emergencias"])),
+            "vias_30d": vias[:40],
+            "vias_interrumpidas_30d": len({v["url"] for v in vias if v["estado"] == "interrumpido"}),  # emergencias, no frases
+            "decretos": sorted({e["decreto"] for e in naturales if e.get("decreto")}),
+        },
+    }
+
+
 # ---------------------------------------------------------------------- alertas
-def construir_alertas(enso, enfen, avisos, quebradas, silvia, sonics, pronostico, caudales, emergencias=None):
+def construir_alertas(enso, enfen, avisos, quebradas, silvia, sonics, pronostico, caudales, emergencias=None, danos=None, dengue=None):
     """Síntesis ordenable por nivel (1 bajo … 4 muy alto). 'origen' distingue aviso oficial,
     salida de modelo global o cálculo propio. Nunca inventa: cada alerta cita su dato."""
     al = []
@@ -887,6 +1206,42 @@ def construir_alertas(enso, enfen, avisos, quebradas, silvia, sonics, pronostico
                    "titulo": f"COEN: {n} {'reporte' if n == 1 else 'reportes'} de emergencia por lluvias, huaycos o inundaciones en 72 h",
                    "detalle": (f"Departamentos con reportes: {', '.join(deps)}. " if deps else "") + f"{em.get('lluvia_30d', 0)} reportes en los últimos 30 días. Daños ya ocurridos, registrados por el COEN-INDECI (no es pronóstico).",
                    "fuente": "COEN · INDECI", "url": "https://portal.indeci.gob.pe/emergencias/"})
+    rd = (danos or {}).get("resumen") or {}
+    tot = rd.get("totales_30d") or {}
+    if rd.get("emergencias_30d"):
+        victimas = (tot.get("fallecidos") or 0) + (tot.get("desaparecidos") or 0)
+        partes = [f"{_miles(tot[c])} {e}" for c, e in (("fallecidos", "fallecidos"), ("desaparecidos", "desaparecidos"), ("lesionados", "lesionados"),
+                                                         ("damnificados", "damnificados"), ("afectados", "personas afectadas")) if tot.get(c)]
+        mat = [f"{_miles(tot[c])} {e}" for c, e in (("viviendas_destruidas", "viviendas destruidas"), ("viviendas_inhabitables", "inhabitables"),
+                                                    ("viviendas_afectadas", "afectadas"), ("puentes", "puentes"), ("eess_afectados", "establecimientos de salud"),
+                                                    ("ie_afectadas", "locales educativos")) if tot.get(c)]
+        mat = [re.sub(r"^1 (puente|local educativo|establecimiento de salud)s?\b", r"1 \1", m.replace("1 locales educativos", "1 local educativo").replace("1 establecimientos", "1 establecimiento")) for m in mat]
+        if tot.get("vias_km"):
+            mat.append(f"{tot['vias_km']:.1f} km de vías")
+        if tot.get("cultivo_perdido_ha"):
+            mat.append(f"{tot['cultivo_perdido_ha']:.0f} ha de cultivo perdidas")
+        top = [p for p in rd.get("por_departamento_30d") or [] if p.get("fallecidos") or p.get("damnificados")][:5]
+        if partes or mat:
+            al.append({"id": "coen-danos", "tipo": "impacto", "nivel": 4 if victimas else 3 if tot.get("damnificados") else 2, "origen": "oficial",
+                       "titulo": f"Daños por eventos naturales en 30 días: {', '.join(partes[:3]) or ', '.join(mat[:2])}",
+                       "detalle": "; ".join(x for x in (", ".join(partes), ", ".join(mat)) if x) + ". "
+                                  + (f"Más afectados: {', '.join(p['departamento'] + (f" ({p['fallecidos']} {'fallecido' if p['fallecidos'] == 1 else 'fallecidos'})" if p.get('fallecidos') else '') for p in top)}. " if top else "")
+                                  + f"{rd.get('con_cifras_30d', 0)} de {rd['emergencias_30d']} emergencias con cifras; {rd.get('en_evaluacion_30d', 0)} aún en evaluación (EDAN preliminar, puede subir).",
+                       "fuente": "COEN · INDECI (PDF de reportes)", "url": "https://portal.indeci.gob.pe/emergencias/"})
+    vias, _vistas = [], set()
+    for v in rd.get("vias_30d") or []:          # una por emergencia: la primera frase "interrumpido"
+        if v.get("estado") == "interrumpido" and v.get("url") not in _vistas:
+            _vistas.add(v.get("url"))
+            vias.append(v)
+    if vias:
+        codigos = sorted({c for v in vias for c in v.get("vias") or []})
+        nac = [c for c in codigos if c.startswith("PE-")]
+        al.append({"id": "coen-transito", "tipo": "transporte", "nivel": 3 if nac or len(vias) >= 3 else 2, "origen": "oficial",
+                   "titulo": f"Tránsito interrumpido en {len(vias)} {'emergencia' if len(vias) == 1 else 'emergencias'} por eventos naturales (30 días)"
+                             + (f", incl. red vial nacional {', '.join(nac[:4])}" if nac else ""),
+                   "detalle": "; ".join(f"{v.get('distrito') or v.get('departamento') or ''} ({v.get('departamento') or ''}): {v['texto'][:140]}" for v in vias[:5])
+                              + ". Según los COE sectoriales (MTC) citados por el COEN; el estado puede haber cambiado.",
+                   "fuente": "COEN · INDECI / COES MTC", "url": "https://portal.indeci.gob.pe/emergencias/"})
     for h in (avisos or {}).get("hidrologicos", []):
         if h.get("nivel"):
             al.append({"id": f"hidro-{h.get('id')}", "tipo": "rios", "nivel": h["nivel"], "origen": "oficial",
@@ -1059,6 +1414,35 @@ def ejecutar(fetch=http_get, now=None):
                      [[e.get("publicado_utc"), e.get("clase"), e.get("tipo"), e.get("evento"), e.get("departamento"), e.get("provincia"), e.get("distrito"), e.get("numero"), e.get("reporte_n"), e.get("titulo"), e.get("url")]
                       for e in emergencias["items"]])
 
+    # Daños: depende de la lista de emergencias, así que corre después del resto (no en paralelo).
+    danos_prev = leer_json("danos.json", {}, tipo=dict)
+    danos = danos_prev if danos_prev.get("emergencias") is not None else None
+    if os.environ.get("NINO_SIN_INDECI") != "1" and os.environ.get("NINO_SIN_DANOS") != "1":
+        ti, prev = time.time(), fuentes_previas.get("INDECI_DANOS", {})
+        st = {"id": "INDECI_DANOS", "nombre": "COEN · INDECI cifras de daños (PDF de cada reporte)", "tipo": "reporte",
+              "ultimo_exito": prev.get("ultimo_exito"), "registros": prev.get("registros")}
+        try:
+            if not ok("INDECI_COEN"):
+                raise RuntimeError("el feed del COEN no respondió: no hay reportes nuevos que leer")
+            reportes, procesados = descargar_danos(emergencias, danos_prev.get("emergencias"), danos_prev.get("procesados"), fetch=fetch,
+                                                   fetch_bin=(lambda u: fetch(u, binario=True)) if fetch is not http_get else None, hasta=hasta)
+            danos = {**construir_danos(reportes, hasta), "procesados": procesados, "generado_utc": ahora_iso(hasta)}
+            escribir("danos.json", danos)
+            st.update(estado="ok", error=None, ultimo_exito=ahora_iso(hasta), registros=len(danos["emergencias"]))
+        except Exception as e:  # noqa: BLE001
+            st.update(estado="previo" if danos else "error", error=str(e)[:300])
+        st["duracion_ms"] = int((time.time() - ti) * 1000)
+        fuentes_estado.append(st)
+        log("fuente", **st)
+    elif "INDECI_DANOS" in fuentes_previas:
+        fuentes_estado.append(fuentes_previas["INDECI_DANOS"])
+    if danos and danos.get("emergencias"):
+        escribir_csv("nino-danos-coen.csv", ["publicado_utc", "sinpad", "tipo", "evento", "departamento", "provincia", "distrito", *CAMPOS_DANOS, "transito", "decreto", "url", "pdf"],
+                     [[e.get("publicado_utc"), e.get("sinpad"), e.get("tipo"), e.get("evento"), e.get("departamento"), e.get("provincia"), e.get("distrito"),
+                       *[(e.get("cifras") or {}).get(c) for c in CAMPOS_DANOS],
+                       "; ".join(f"{t['estado']}: {', '.join(t['vias']) or 's/c'}" for t in e.get("transito") or []), e.get("decreto"), e.get("url"), e.get("pdf")]
+                      for e in danos["emergencias"]])
+
     quebradas_prev = leer_json("quebradas.json", None, tipo=dict)
     quebradas = resultados.get("SENAMHI_QUEBRADAS") or quebradas_prev
     if quebradas:
@@ -1088,10 +1472,10 @@ def ejecutar(fetch=http_get, now=None):
     if caud:
         escribir("caudales.json", {"generado_utc": marca("OPEN_METEO_CAUDAL", caud_prev), "atribucion": "GloFAS v4 (Copernicus EMS) vía Open-Meteo (CC BY 4.0)", "rios": caud})
 
-    alertas = construir_alertas(enso, enfen, avisos, quebradas, silvia, sonics, pron, caud, emergencias)
+    alertas = construir_alertas(enso, enfen, avisos, quebradas, silvia, sonics, pron, caud, emergencias, danos)
     escribir("alertas.json", {"generado_utc": ahora_iso(hasta), "alertas": alertas,
                               "resumen": {"total": len(alertas), "por_nivel": {str(n): sum(1 for a in alertas if a["nivel"] == n) for n in (1, 2, 3, 4)},
-                                          "por_tipo": {t: sum(1 for a in alertas if a["tipo"] == t) for t in ("enso", "lluvias", "huaycos", "rios", "calor", "frio", "otros")}}})
+                                          "por_tipo": {t: sum(1 for a in alertas if a["tipo"] == t) for t in ("enso", "lluvias", "huaycos", "rios", "calor", "frio", "impacto", "transporte", "salud", "otros")}}})
 
     hubo_exito = any(f["estado"] == "ok" for f in fuentes_estado if f["id"] in tareas)
     # ¿SENAMHI/ENFEN bloquean esta IP? (datacenters: GitHub Actions, VPS). Se anota para la UI.

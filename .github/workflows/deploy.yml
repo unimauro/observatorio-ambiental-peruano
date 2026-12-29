@@ -54,7 +54,7 @@ jobs:
               echo "::notice::sin versión publicada válida de $f; se usa la del repo"
             fi
           done
-          for f in estado enso enfen avisos emergencias quebradas silvia sonics estacional pronostico caudales; do
+          for f in estado enso enfen avisos emergencias danos dengue quebradas silvia sonics estacional pronostico caudales; do
             curl -fsS --max-time 60 "$SITE/nino/$f.json" -o /tmp/prev.json || continue
             python - "$f" <<'PY'
           import json, sys
@@ -92,6 +92,10 @@ jobs:
       - name: Ingesta El Niño, lluvias y calor (NOAA + ENFEN + SENAMHI + Open-Meteo)
         env:
           NINO_TIMEOUT: ${{ vars.NINO_TIMEOUT || '90' }}
+          # Cifras de daños (PDF del COEN, requiere poppler) y dengue (CDC, servidor muy lento): las
+          # actualiza la Mac con etl/sync_nino_local.sh; aquí se conserva la última versión publicada.
+          NINO_SIN_DANOS: '1'
+          NINO_SIN_CDC: '1'
         # 0 = ok · 3 = todas las fuentes cayeron (se publica la última versión válida)
         run: |
           set +e

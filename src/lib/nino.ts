@@ -2,7 +2,7 @@
 // Los datos los genera etl/build_nino.py en public/data/nino/.
 
 export type Origen = 'oficial' | 'modelo' | 'calculado'
-export type TipoAlerta = 'enso' | 'lluvias' | 'huaycos' | 'rios' | 'calor' | 'frio' | 'otros'
+export type TipoAlerta = 'enso' | 'lluvias' | 'huaycos' | 'rios' | 'calor' | 'frio' | 'impacto' | 'transporte' | 'salud' | 'otros'
 
 export interface Alerta {
   id: string
@@ -116,6 +116,41 @@ export interface Pronostico { generado_utc: string; atribucion: string; ciudades
 export interface Rio { rio: string; departamento: string; lat: number; lon: number; serie: { fecha: string; q: number | null; qmax: number | null }[]; media_30d: number | null; pico_7d: number | null; ratio: number | null }
 export interface Caudales { generado_utc: string; atribucion: string; rios: Rio[] }
 
+/** Cifras de daños (EDAN preliminar) que el COEN publica en el PDF de cada reporte. */
+export const CAMPOS_DANOS = ['fallecidos', 'desaparecidos', 'lesionados', 'damnificados', 'afectados', 'viviendas_destruidas', 'viviendas_inhabitables',
+  'viviendas_afectadas', 'vias_km', 'puentes', 'canales_m', 'cultivo_perdido_ha', 'cultivo_afectado_ha', 'eess_afectados', 'ie_afectadas'] as const
+export type CampoDano = typeof CAMPOS_DANOS[number]
+export type Cifras = Partial<Record<CampoDano, number>>
+export interface Transito { estado: 'interrumpido' | 'restringido'; vias: string[]; texto: string }
+export interface EmergenciaDanos {
+  clave: string; url: string; pdf: string | null; titulo: string; publicado_utc: string | null; tipo: string; evento: string | null
+  departamento: string | null; provincia: string | null; distrito: string | null; sinpad: string | null; decreto: string | null
+  actualizado: string | null; en_evaluacion: boolean; cifras: Cifras; transito: Transito[]; hechos: string[]
+}
+export interface Danos {
+  generado_utc: string; fuente: string; pagina: string; emergencias: EmergenciaDanos[]
+  resumen: {
+    emergencias_30d: number; con_cifras_30d: number; en_evaluacion_30d: number; totales_30d: Record<CampoDano, number>
+    por_departamento_30d: ({ departamento: string; emergencias: number } & Record<CampoDano, number>)[]
+    vias_30d: (Transito & { departamento: string | null; distrito: string | null; evento: string | null; publicado_utc: string | null; url: string })[]
+    vias_interrumpidas_30d: number; decretos: string[]
+  }
+}
+
+/** Una vía por emergencia: primero las interrumpidas (la frase más reciente de cada reporte). */
+export function viasPorEmergencia(d: Danos | null) {
+  const vistas = new Set<string>()
+  const out: Danos['resumen']['vias_30d'] = []
+  for (const estado of ['interrumpido', 'restringido'] as const) {
+    for (const v of d?.resumen.vias_30d ?? []) {
+      if (v.estado !== estado || vistas.has(v.url)) continue
+      vistas.add(v.url)
+      out.push(v)
+    }
+  }
+  return out
+}
+
 /** estado: ok · previo (la fuente no respondió, se publica su última versión válida) · error (sin datos) */
 export interface FuenteEstado { id: string; nombre: string; tipo: string; estado: 'ok' | 'previo' | 'error'; error: string | null; registros: number | null; ultimo_exito: string | null; duracion_ms: number }
 export interface EstadoNino {
@@ -131,6 +166,9 @@ export const TIPOS: { id: TipoAlerta | 'todas'; etiqueta: string; icono: string 
   { id: 'rios', etiqueta: 'Ríos', icono: '🏞️' },
   { id: 'calor', etiqueta: 'Calor', icono: '🌡️' },
   { id: 'frio', etiqueta: 'Frío', icono: '🥶' },
+  { id: 'impacto', etiqueta: 'Vidas y daños', icono: '🏚️' },
+  { id: 'transporte', etiqueta: 'Transporte', icono: '🚧' },
+  { id: 'salud', etiqueta: 'Salud', icono: '🩺' },
   { id: 'otros', etiqueta: 'Otros avisos', icono: '💨' },
 ]
 

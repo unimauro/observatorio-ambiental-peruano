@@ -9,10 +9,10 @@ import {
 import { fmt } from '../lib/data'
 import {
   TIPOS, NIVELES, ORIGENES, filtrarAlertas, nivelMaximo, parseCcpp, desdeColumnar, frescura, hace, horaLima, diaCorto,
-  colorLluvia, colorCalor, colorCategoria, serieMensual, episodios, hoyLima, diaVigente, wmsAviso, ordenarAvisos, TIPO_EMERGENCIA, EMERGENCIAS_LLUVIA,
+  colorLluvia, colorCalor, colorCategoria, serieMensual, episodios, hoyLima, diaVigente, wmsAviso, ordenarAvisos, TIPO_EMERGENCIA, EMERGENCIAS_LLUVIA, viasPorEmergencia,
 } from '../lib/nino'
 import type {
-  Alerta, AlertasArchivo, Enso, Enfen, Avisos, AvisoMet, Emergencias, Quebradas, Silvia, Sonics, Estacional, Pronostico, Caudales, EstadoNino, TipoAlerta,
+  Alerta, AlertasArchivo, Enso, Enfen, Avisos, AvisoMet, Emergencias, Quebradas, Silvia, Sonics, Estacional, Pronostico, Caudales, EstadoNino, TipoAlerta, Danos,
 } from '../lib/nino'
 
 const base = import.meta.env.BASE_URL
@@ -107,6 +107,7 @@ export default function Nino() {
   const [pron, setPron] = useState<Pronostico | null>(null)
   const [caud, setCaud] = useState<Caudales | null>(null)
   const [emerg, setEmerg] = useState<Emergencias | null>(null)
+  const [danos, setDanos] = useState<Danos | null>(null)
   // Aviso meteorológico dibujado en el mapa (el GeoServer solo devuelve el polígono de un aviso y día concretos)
   const [avisoOn, setAvisoOn] = useState(true)
   const [avisoSel, setAvisoSel] = useState<string>('')
@@ -129,9 +130,10 @@ export default function Nino() {
         cargar<EstadoNino>('estado.json'), cargar<AlertasArchivo>('alertas.json'), cargar<Enso>('enso.json'), cargar<Enfen>('enfen.json'),
         cargar<Avisos>('avisos.json'), cargar<Quebradas>('quebradas.json'), cargar<Silvia>('silvia.json'), cargar<Sonics>('sonics.json'),
         cargar<Estacional>('estacional.json'), cargar<Pronostico>('pronostico.json'), cargar<Caudales>('caudales.json'), cargar<Emergencias>('emergencias.json'),
+        cargar<Danos>('danos.json'),
       ])
       if (!vivo) return
-      const set = [setEstado, setAlertas, setEnso, setEnfen, setAvisos, setQuebradas, setSilvia, setSonics, setEstacional, setPron, setCaud, setEmerg] as ((v: any) => void)[]
+      const set = [setEstado, setAlertas, setEnso, setEnfen, setAvisos, setQuebradas, setSilvia, setSonics, setEstacional, setPron, setCaud, setEmerg, setDanos] as ((v: any) => void)[]
       r.forEach((x, i) => { if (x.status === 'fulfilled') set[i](x.value) })
       setErrorCarga(r[1].status === 'rejected' && r[0].status === 'rejected' ? 'No se pudieron cargar los datos. Reintentando automáticamente.' : null)
       setReloj(Date.now())
@@ -153,6 +155,7 @@ export default function Nino() {
   const avisosMet = useMemo(() => ordenarAvisos((avisos?.meteorologicos ?? []).filter((x): x is AvisoMet => !!x && typeof x === 'object' && 'numero' in x && Array.isArray((x as AvisoMet).dias))), [avisos])
   const avisoAct = avisosMet.find((x) => x.numero === avisoSel) ?? avisosMet[0] ?? null
   const hoy = hoyLima(reloj)
+  const viasDanos = useMemo(() => viasPorEmergencia(danos), [danos])
   const emergLluvia = useMemo(() => (emerg?.items ?? []).filter((e) => EMERGENCIAS_LLUVIA.includes(e.tipo)), [emerg])
 
   // Al llegar los avisos: seleccionar el más grave y el día que corresponde a hoy
@@ -473,6 +476,80 @@ export default function Nino() {
         <span className="text-slate-400">Las capas "imagen" se dibujan desde el GeoServer del SENAMHI y pueden tardar.</span>
       </div>
 
+      {/* Impacto: vidas, vivienda, transporte, agro (cifras del COEN) */}
+      <h2 className="text-xl font-bold pt-1">Impacto en vidas, vivienda, transporte y agro</h2>
+      {danos && danos.resumen.emergencias_30d > 0 ? (() => {
+        const t = danos.resumen.totales_30d
+        const kpis: [string, number | undefined, string, string?][] = [
+          ['Fallecidos', t.fallecidos, '#7f1d1d'], ['Desaparecidos', t.desaparecidos, '#9a3412'], ['Lesionados', t.lesionados, '#b45309'],
+          ['Damnificados', t.damnificados, '#334155', 'perdieron vivienda o medios de vida'], ['Personas afectadas', t.afectados, '#475569'],
+          ['Viviendas destruidas o inhabitables', (t.viviendas_destruidas ?? 0) + (t.viviendas_inhabitables ?? 0), '#334155'],
+          ['Emergencias con tránsito interrumpido', danos.resumen.vias_interrumpidas_30d, '#0f766e'],
+          ['Cultivo perdido', t.cultivo_perdido_ha, '#3f6212', 'ha'],
+        ]
+        return (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {kpis.map(([et, v, color, nota]) => (
+                <div key={et} className="bg-white border border-slate-200 rounded-xl px-3 py-2.5">
+                  <div className="text-2xl font-bold tabular-nums" style={{ color }}>{(v ?? 0).toLocaleString('es-PE', { maximumFractionDigits: 1 })}{nota === 'ha' ? <span className="text-sm font-medium"> ha</span> : null}</div>
+                  <div className="text-xs text-slate-600 leading-tight">{et}</div>
+                  {nota && nota !== 'ha' && <div className="text-[10px] text-slate-400">{nota}</div>}
+                </div>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500">
+              Últimos 30 días · {danos.resumen.emergencias_30d} emergencias por eventos naturales registradas por el COEN, {danos.resumen.con_cifras_30d} con cifras y {danos.resumen.en_evaluacion_30d} aún en evaluación (EDAN preliminar: las cifras suelen subir).
+              Se cuenta una vez cada emergencia (código SINPAD), con su reporte más reciente. Cifras leídas automáticamente del PDF de cada reporte: verifica en el enlace antes de citarlas.
+              {danos.resumen.decretos.length > 0 && <> Estados de emergencia citados: D. S. {danos.resumen.decretos.join(', ')}.</>}
+            </p>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Tarjeta titulo="Daños por departamento (30 días)" nota="Vida y salud, vivienda, vías (km), puentes y cultivo perdido (ha), según el COEN-INDECI.">
+                <div className="overflow-x-auto -mx-4 px-4">
+                  <table className="text-xs w-full min-w-[520px]">
+                    <thead><tr className="text-left text-slate-500">
+                      <th className="py-1 pr-2 font-medium">Departamento</th><th className="py-1 px-1 font-medium text-right">Emerg.</th><th className="py-1 px-1 font-medium text-right">Fallec.</th>
+                      <th className="py-1 px-1 font-medium text-right">Desap.</th><th className="py-1 px-1 font-medium text-right">Damnif.</th><th className="py-1 px-1 font-medium text-right">Viv. dest./inhab.</th>
+                      <th className="py-1 px-1 font-medium text-right">Vías km</th><th className="py-1 pl-1 font-medium text-right">Cultivo ha</th>
+                    </tr></thead>
+                    <tbody>
+                      {danos.resumen.por_departamento_30d.map((d) => (
+                        <tr key={d.departamento} className="border-t border-slate-100 tabular-nums">
+                          <td className="py-1 pr-2 font-medium">{d.departamento}</td><td className="py-1 px-1 text-right">{d.emergencias}</td>
+                          <td className={`py-1 px-1 text-right ${d.fallecidos ? 'font-bold text-red-800' : 'text-slate-300'}`}>{d.fallecidos || '–'}</td>
+                          <td className={`py-1 px-1 text-right ${d.desaparecidos ? 'font-bold text-orange-800' : 'text-slate-300'}`}>{d.desaparecidos || '–'}</td>
+                          <td className="py-1 px-1 text-right">{d.damnificados || '–'}</td>
+                          <td className="py-1 px-1 text-right">{(d.viviendas_destruidas + d.viviendas_inhabitables) || '–'}</td>
+                          <td className="py-1 px-1 text-right">{d.vias_km ? d.vias_km.toFixed(2) : '–'}</td>
+                          <td className="py-1 pl-1 text-right">{d.cultivo_perdido_ha || '–'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </Tarjeta>
+              <Tarjeta titulo="Transporte: vías con tránsito interrumpido o restringido" nota="Lo que informan el COE del MTC y los gobiernos locales en cada reporte del COEN. Puede haberse restablecido después; para el estado en tiempo real consulta SUTRAN (línea 1844).">
+                {viasDanos.length ? (
+                  <ul className="space-y-2 text-sm max-h-[420px] overflow-y-auto pr-1">
+                    {viasDanos.map((v) => (
+                      <li key={v.url} className={`border-l-4 pl-3 ${v.estado === 'interrumpido' ? 'border-l-red-500' : 'border-l-amber-400'}`}>
+                        <div className="font-medium leading-snug">
+                          <span className={`text-[10px] uppercase tracking-wide font-semibold mr-1.5 ${v.estado === 'interrumpido' ? 'text-red-700' : 'text-amber-700'}`}>{v.estado}</span>
+                          {v.vias.length > 0 && <span className="font-mono text-xs mr-1.5">{v.vias.join(', ')}</span>}
+                          {v.distrito ? v.distrito.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase()) : ''}{v.departamento ? ` · ${v.departamento}` : ''}
+                        </div>
+                        <p className="text-xs text-slate-600">{v.texto}</p>
+                        <div className="text-[11px] text-slate-400">{v.publicado_utc ? horaLima(v.publicado_utc) : ''} · <a className="underline hover:text-sky-700" href={v.url} target="_blank" rel="noreferrer noopener">reporte COEN ↗</a></div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="text-sm text-slate-400">Ningún reporte del COEN menciona vías interrumpidas en 30 días.</p>}
+              </Tarjeta>
+            </div>
+          </div>
+        )
+      })() : <p className="text-sm text-slate-400">{cargando ? 'Cargando…' : 'Aún no hay cifras de daños del COEN para los últimos 30 días.'}</p>}
+
       {/* Avisos meteorológicos y emergencias reales */}
       <h2 className="text-xl font-bold pt-1">Avisos meteorológicos y emergencias</h2>
       <div className="grid gap-4 lg:grid-cols-2">
@@ -789,6 +866,7 @@ export default function Nino() {
           <a className="underline hover:text-sky-700" download href={`${base}data/csv/nino-avisos-hidro.csv`}>avisos hidrológicos (CSV)</a>{' · '}
           <a className="underline hover:text-sky-700" download href={`${base}data/csv/nino-avisos-met.csv`}>avisos meteorológicos (CSV)</a>{' · '}
           <a className="underline hover:text-sky-700" download href={`${base}data/csv/nino-emergencias-coen.csv`}>emergencias COEN (CSV)</a>{' · '}
+          <a className="underline hover:text-sky-700" download href={`${base}data/csv/nino-danos-coen.csv`}>daños COEN por emergencia (CSV)</a>{' · '}
           <a className="underline hover:text-sky-700" href={`${base}data/nino/enso.json`} target="_blank" rel="noreferrer noopener">series Niño 1+2 / 3.4 (JSON)</a>{' · '}
           <a className="underline hover:text-sky-700" href={`${base}data/nino/alertas.json`} target="_blank" rel="noreferrer noopener">alertas (JSON)</a>{' · '}
           <a className="underline hover:text-sky-700" href={`${base}data/nino/estado.json`} target="_blank" rel="noreferrer noopener">estado de la ingesta (JSON)</a>
